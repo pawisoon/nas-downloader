@@ -6,10 +6,23 @@ from pathlib import Path
 from flask import Blueprint, current_app, jsonify, request
 from flask_login import login_required
 
-from ..manifest import manifest_to_db, parse_manifest, validate_manifest
+from ..manifest import (
+    apply_refresh,
+    manifest_to_db,
+    parse_manifest,
+    validate_manifest,
+    validate_refresh,
+)
 from ..models import Job, LogEntry, Manifest, db
 from ..verify import verify_job
-from ..worker import cancel_job, pause_manifest, resume_manifest, retry_job, submit_manifest
+from ..worker import (
+    cancel_job,
+    pause_manifest,
+    requeue_after_refresh,
+    resume_manifest,
+    retry_job,
+    submit_manifest,
+)
 
 log = logging.getLogger(__name__)
 api_bp = Blueprint("api", __name__)
@@ -19,24 +32,21 @@ def _err(msg: str, code: int = 400):
     return jsonify({"error": msg}), code
 
 
+def _read_manifest_body() -> bytes | None:
+    """Manifest JSON from a multipart ``manifest_file`` upload or the raw body."""
+    if request.content_type and "multipart" in request.content_type:
+        f = request.files.get("manifest_file")
+        return f.read() if f else None
+    return request.get_data()
+
+
 # ── manifests ─────────────────────────────────────────────────────────────────
 
 
 @api_bp.route("/api/manifests", methods=["POST"])
 @login_required
 def upload_manifest():
-    raw: str | bytes | None = None
-
-    if request.content_type and "multipart" in request.content_type:
-        f = request.files.get("manifest_file")
-        if not f:
-            return _err("No file provided")
-        raw = f.read()
-    elif request.is_json:
-        raw = request.get_data()
-    else:
-        raw = request.get_data()
-
+    raw = _read_manifest_body()
     if not raw:
         return _err("Empty body")
 
@@ -129,6 +139,59 @@ def patch_manifest_headers(manifest_id: str):
     m.default_headers = current
     db.session.commit()
     return jsonify({"headers": current})
+
+
+@api_bp.route("/api/manifests/<manifest_id>/refresh", methods=["POST"])
+@login_required
+def refresh_manifest(manifest_id: str):
+    """Feed fresh credentials into an existing manifest.
+
+    Body: a regenerated manifest JSON (multipart ``manifest_file`` or raw
+    body). Jobs are matched by ``files[].id``; their ``url`` and ``headers``
+    are replaced, and ``defaults.headers`` replaces the manifest's headers.
+    Finished files are not re-downloaded; partial ``.part`` files resume.
+    Every unfinished job gets a fresh retry budget.
+
+    ``?resume=0`` keeps a paused manifest paused (default: resume it).
+    """
+    m = Manifest.query.get_or_404(manifest_id)
+    raw = _read_manifest_body()
+    if not raw:
+        return _err("Empty body")
+    try:
+        data = parse_manifest(raw)
+    except Exception as exc:
+        return _err(f"Invalid JSON: {exc}")
+    errors = validate_refresh(data)
+    if errors:
+        return _err("; ".join(errors[:20]))
+
+    result = apply_refresh(m, data)
+    db.session.add(
+        LogEntry(
+            level="INFO",
+            manifest_id=manifest_id,
+            message=(
+                f"Credentials refreshed: {result['jobs_updated']} job URL/headers updated"
+                + (", default headers replaced" if result["headers_replaced"] else "")
+                + (
+                    f", {result['unknown_count']} unknown file ids ignored"
+                    if result["unknown_count"]
+                    else ""
+                )
+            ),
+        )
+    )
+    db.session.commit()
+
+    resume = request.args.get("resume", "1") not in ("0", "false", "no")
+    resume = resume and m.status in ("paused", "done", "running")
+    result["jobs_requeued"] = requeue_after_refresh(
+        manifest_id, current_app._get_current_object(), resume=resume
+    )
+    db.session.expire_all()
+    result["status"] = db.session.get(Manifest, manifest_id).status
+    return jsonify(result)
 
 
 @api_bp.route("/api/manifests/<manifest_id>/retry-failed", methods=["POST"])

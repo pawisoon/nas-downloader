@@ -130,6 +130,32 @@ Navigate to `http://<nas-ip>:8080` and sign in.
 
 ---
 
+## When a session expires mid-way
+
+Signed URLs and session cookies expire. When a download gets **HTTP 401 or 403**,
+nas-downloader treats it as an expired session rather than a broken file:
+
+- the manifest is **paused** automatically and a yellow banner appears,
+- the job goes back to `pending` **without using up a retry**, so the rest of the
+  queue doesn't fail one by one.
+
+To continue, regenerate the manifest with a fresh session (same file `id`s), open
+the manifest and click **Refresh token**, then upload or paste it. For every
+matching `id` the `url` and per-file `headers` are replaced, and
+`defaults.headers` replaces the manifest's headers. Finished files are kept,
+`.part` files resume, and every unfinished file gets a fresh retry budget. A
+partial payload works too:
+
+```json
+{ "defaults": { "headers": { "Cookie": "session=NEW" } } }
+```
+
+```json
+{ "files": [ { "id": "unique-stable-id", "url": "https://cdn.example.com/x.webm?token=NEW" } ] }
+```
+
+---
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -164,6 +190,10 @@ docker run --rm ghcr.io/pawisoon/nas-downloader:latest \
 | `POST` | `/api/manifests/{id}/start` | Start or resume downloads |
 | `POST` | `/api/manifests/{id}/pause` | Pause all running jobs |
 | `POST` | `/api/manifests/{id}/verify` | Run integrity check on completed files |
+| `POST` | `/api/manifests/{id}/refresh` | Feed fresh URLs/headers into an existing manifest, matched by `files[].id` (`?resume=0` to stay paused) |
+| `PATCH` | `/api/manifests/{id}/headers` | Merge keys into `defaults.headers` |
+| `POST` | `/api/manifests/{id}/retry-failed` | Re-queue every failed/skipped/corrupt job |
+| `DELETE` | `/api/manifests/{id}` | Delete manifest and jobs (files on disk are kept) |
 | `GET` | `/api/manifests/{id}/jobs` | Paged job list (`?status=`, `?page=`, `?per_page=`) |
 | `POST` | `/api/jobs/{id}/retry` | Re-queue a failed/corrupt job |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel a pending/running job |
