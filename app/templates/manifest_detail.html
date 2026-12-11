@@ -34,10 +34,54 @@
         Pause
       </button>
 
+      <button @click="openRefresh()"
+              class="rounded bg-indigo-700 px-3 py-1.5 text-xs font-medium hover:bg-indigo-600 transition-colors">
+        Refresh token
+      </button>
+
       <button @click="verify()"
               class="rounded bg-gray-700 px-3 py-1.5 text-xs font-medium hover:bg-gray-600 transition-colors">
         Verify
       </button>
+    </div>
+  </div>
+
+  <!-- Session expired banner -->
+  <div x-show="authExpired" x-cloak
+       class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded border border-yellow-700 bg-yellow-900/40 px-4 py-2 text-sm text-yellow-100">
+    <span>Session expired (HTTP <span x-text="authExpired"></span>). Downloads are paused and no retries were used up. Feed in a fresh manifest to continue.</span>
+    <button @click="openRefresh()"
+            class="rounded bg-yellow-700 px-3 py-1 text-xs font-medium hover:bg-yellow-600">Refresh token</button>
+  </div>
+
+  <!-- Refresh token modal -->
+  <div x-show="refresh.open" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+       @keydown.escape.window="refresh.open = false">
+    <div class="w-full max-w-2xl rounded border border-gray-700 bg-gray-800 p-5" @click.outside="refresh.open = false">
+      <h2 class="mb-1 text-base font-semibold text-white">Refresh token</h2>
+      <p class="mb-3 text-xs text-gray-400">
+        Load a freshly generated manifest (same file <code>id</code>s). New <code>url</code>s, per-file
+        <code>headers</code> and <code>defaults.headers</code> replace the old ones. Finished files are kept,
+        partial files resume, and every unfinished file gets a fresh retry budget.
+      </p>
+      <input type="file" accept=".json,application/json" @change="loadRefreshFile($event)"
+             class="mb-2 block w-full text-xs text-gray-300 file:mr-3 file:rounded file:border-0 file:bg-gray-700 file:px-3 file:py-1 file:text-gray-200">
+      <textarea x-model="refresh.text" rows="10" spellcheck="false"
+                placeholder='…or paste JSON here, e.g. {"defaults": {"headers": {"Cookie": "…"}}, "files": [{"id": "…", "url": "…"}]}'
+                class="w-full rounded border border-gray-700 bg-gray-900 p-2 font-mono text-xs text-gray-200"></textarea>
+      <label class="mt-2 flex items-center gap-2 text-xs text-gray-300">
+        <input type="checkbox" x-model="refresh.resume"> Resume downloads afterwards
+      </label>
+      <div x-show="refresh.error" class="mt-2 text-xs text-red-400" x-text="refresh.error"></div>
+      <div class="mt-4 flex justify-end gap-2">
+        <button @click="refresh.open = false"
+                class="rounded bg-gray-700 px-3 py-1.5 text-xs font-medium hover:bg-gray-600">Cancel</button>
+        <button @click="submitRefresh()" :disabled="refresh.busy || !refresh.text.trim()"
+                class="rounded bg-indigo-700 px-3 py-1.5 text-xs font-medium hover:bg-indigo-600 disabled:opacity-50">
+          <span x-text="refresh.busy ? 'Applying…' : 'Apply'"></span>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -149,6 +193,8 @@ function manifestDetail(manifest, initialJobs) {
     manifestStatus: manifest.status,
     sseConnected: false,
     alert: '',
+    authExpired: null,  // HTTP status code when paused for an expired session
+    refresh: { open: false, text: '', resume: true, busy: false, error: '' },
     collapsedFolders: {},
     jobs: {},          // keyed by job.id
     jobsByFolder: {},  // folder → [job, ...]
@@ -172,6 +218,10 @@ function manifestDetail(manifest, initialJobs) {
       }
       this._rebuildFolders()
       this._rebuildCounts()
+      if (this.manifestStatus === 'paused') {
+        const hit = initialJobs.find(j => j.status === 'pending' && /^auth expired \(HTTP (\d+)\)/.test(j.last_error || ''))
+        if (hit) this.authExpired = hit.last_error.match(/HTTP (\d+)/)[1]
+      }
       this._connectSSE()
     },
 
@@ -219,6 +269,10 @@ function manifestDetail(manifest, initialJobs) {
           break
         case 'manifest_done':
           this.manifestStatus = 'done'
+          break
+        case 'auth_expired':
+          this.manifestStatus = 'paused'
+          this.authExpired = ev.status_code
           break
       }
     },
@@ -325,6 +379,42 @@ function manifestDetail(manifest, initialJobs) {
 
     async cancelJob(jobId) {
       await apiFetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' })
+    },
+
+    openRefresh() {
+      this.refresh.error = ''
+      this.refresh.open = true
+    },
+
+    async loadRefreshFile(e) {
+      const f = e.target.files[0]
+      if (f) this.refresh.text = await f.text()
+    },
+
+    async submitRefresh() {
+      this.refresh.error = ''
+      try { JSON.parse(this.refresh.text) } catch (err) { this.refresh.error = `Invalid JSON: ${err.message}`; return }
+      this.refresh.busy = true
+      try {
+        const r = await apiFetch(`/api/manifests/${this.manifestId}/refresh?resume=${this.refresh.resume ? 1 : 0}`,
+                                 { method: 'POST', body: this.refresh.text })
+        const d = await r.json()
+        if (!r.ok) { this.refresh.error = d.error || 'Refresh failed'; return }
+        for (const j of Object.values(this.jobs)) {
+          if (['pending', 'failed', 'corrupt'].includes(j.status)) { j.status = 'pending'; j.last_error = '' }
+        }
+        this._rebuildCounts()
+        this.manifestStatus = d.status
+        this.authExpired = null
+        this.refresh.open = false
+        this.refresh.text = ''
+        this.alert = `Token refreshed: ${d.jobs_updated} file(s) updated` +
+          (d.headers_replaced ? ', headers replaced' : '') +
+          `, ${d.jobs_requeued} re-queued` +
+          (d.unknown_count ? `, ${d.unknown_count} unknown id(s) ignored` : '')
+      } finally {
+        this.refresh.busy = false
+      }
     },
   }
 }

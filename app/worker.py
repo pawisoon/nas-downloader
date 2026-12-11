@@ -26,6 +26,10 @@ _job_flags: dict[str, tuple[threading.Event, threading.Event]] = {}
 _flags_lock = threading.Lock()
 _app_ref: Flask | None = None
 _BACKOFF_CAP = 300
+# HTTP statuses that mean "your session/token is no longer valid". Retrying with
+# the same credentials is pointless, so these pause the manifest instead of
+# burning the job's retry budget.
+AUTH_ERROR_STATUSES = frozenset({401, 403})
 
 
 def shutdown_worker() -> None:
@@ -172,6 +176,26 @@ def retry_job(job_id: str, app: Flask) -> None:
             _enqueue(job_id)
 
 
+def requeue_after_refresh(manifest_id: str, app: Flask, *, resume: bool) -> int:
+    """After new credentials were fed in: give every unfinished job a fresh
+    retry budget and (optionally) resume the manifest. Returns jobs reset."""
+    with app.app_context():
+        jobs = Job.query.filter(
+            Job.manifest_id == manifest_id,
+            Job.status.in_(["pending", "failed", "corrupt"]),
+        ).all()
+        for j in jobs:
+            j.status = "pending"
+            j.attempt_count = 0
+            j.next_retry_at = None
+            j.last_error = None
+        manifest = db.session.get(Manifest, manifest_id)
+        db.session.commit()
+        if manifest and (resume or manifest.status == "running"):
+            resume_manifest(manifest_id)
+        return len(jobs)
+
+
 def sweep_stale_parts(download_root: Path) -> None:
     for part in download_root.rglob("*.part"):
         try:
@@ -304,6 +328,11 @@ def _do_download(
     if not job or not manifest:
         return
 
+    # Manifest paused (by the user, or by an auth failure): leave the job
+    # pending. resume_manifest() re-enqueues every pending job.
+    if manifest.status == "paused" and not cancel_flag.is_set():
+        return
+
     if cancel_flag.is_set() or job.status == "skipped":
         job.status = "skipped"
         db.session.commit()
@@ -331,10 +360,21 @@ def _do_download(
             )
             return
 
-    job.status = "running"
-    job.attempt_count = (job.attempt_count or 0) + 1
-    job.started_at = datetime.now(UTC)
+    # Claim the job atomically: a job can sit in the executor queue twice
+    # (e.g. resume after a retry was already queued). Only one copy may run.
+    claimed = db.session.execute(
+        sa_update(Job)
+        .where(Job.id == job_id, Job.status == "pending")
+        .values(
+            status="running",
+            attempt_count=Job.attempt_count + 1,
+            started_at=datetime.now(UTC),
+        )
+    ).rowcount
     db.session.commit()
+    if not claimed:
+        return
+    db.session.refresh(job)
     _emit(manifest_id, {"type": "job_started", "job_id": job_id, "url": job.url})
 
     part_path = dest_path.parent / (dest_path.name + ".part")
@@ -484,10 +524,46 @@ def _do_download(
 
     except Exception as exc:
         error_msg = str(exc)
-        log.error("Job %s failed (attempt %d): %s", job_id, attempt, error_msg)
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
         j = db.session.get(Job, job_id)
+        if status_code in AUTH_ERROR_STATUSES:
+            log.warning("Job %s: auth error %s, pausing manifest", job_id, status_code)
+            if j:
+                _pause_for_auth(j, manifest, status_code, error_msg)
+            return
+        log.error("Job %s failed (attempt %d): %s", job_id, attempt, error_msg)
         if j:
             _fail_or_retry(j, manifest, error_msg, attempt, retries, backoff_base)
+
+
+def _pause_for_auth(job: Job, manifest: Manifest, status_code: int, error_msg: str) -> None:
+    """Session/token expired: put the job back without using up a retry and
+    pause the whole manifest, so the remaining files don't all fail too."""
+    job.status = "pending"
+    job.next_retry_at = None
+    job.attempt_count = max(0, (job.attempt_count or 1) - 1)
+    job.last_error = f"auth expired (HTTP {status_code}): {error_msg}"
+    db.session.refresh(manifest)  # another thread may have paused it already
+    newly_paused = manifest.status != "paused"
+    if newly_paused:
+        manifest.status = "paused"
+    db.session.commit()
+    _emit(
+        job.manifest_id, {"type": "job_retry_scheduled", "job_id": job.id, "error": job.last_error}
+    )
+    if newly_paused:
+        _db_log(
+            _app_ref,  # type: ignore[arg-type]
+            "WARN",
+            f"HTTP {status_code} on {job.dest}: session expired. Manifest paused; "
+            "refresh the token and resume.",
+            job_id=job.id,
+            manifest_id=job.manifest_id,
+        )
+        _emit(
+            job.manifest_id,
+            {"type": "auth_expired", "job_id": job.id, "status_code": status_code},
+        )
 
 
 def _fail_or_retry(

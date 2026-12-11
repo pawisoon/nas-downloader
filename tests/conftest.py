@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 from argon2 import PasswordHasher
-from sqlalchemy.pool import StaticPool
 
 from app import create_app
 
@@ -45,11 +44,12 @@ def app(tmp_path):
         {
             "TESTING": True,
             "WTF_CSRF_ENABLED": False,
-            "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
-            # Share single in-memory connection across worker threads
+            # File-backed like production: worker threads get their own
+            # connections. A shared in-memory StaticPool connection is not
+            # thread-safe and made worker tests flaky (and crash sqlite).
+            "SQLALCHEMY_DATABASE_URI": f"sqlite:///{state_dir}/test.db",
             "SQLALCHEMY_ENGINE_OPTIONS": {
-                "connect_args": {"check_same_thread": False},
-                "poolclass": StaticPool,
+                "connect_args": {"check_same_thread": False, "timeout": 15},
             },
             "STATE_DIR": str(state_dir),
             "DOWNLOAD_ROOT": str(data_dir),
